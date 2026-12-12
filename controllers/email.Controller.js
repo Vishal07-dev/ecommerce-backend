@@ -1,291 +1,110 @@
 import { createTransport } from 'nodemailer';
 
-export async function sendEmail(req, res) {
-  const { firstName, lastName, email, phone, subject, message } = req.body;
-  const fullName = `${firstName} ${lastName}`;
+/**
+ * Contact form → an email to the shop's inbox.
+ *
+ * Render's free plan blocks outgoing SMTP (ports 25/465/587) since Sept 2025,
+ * so on the live server mail goes through Resend's HTTPS API instead.
+ * Settings (environment variables, never in code):
+ *   RESEND_API_KEY      — Resend API key (live server). Preferred when set.
+ *   CONTACT_TO          — inbox that receives contact messages.
+ *   CONTACT_FROM        — optional sender; default "KŌRA Contact <onboarding@resend.dev>"
+ *                         (Resend's test sender can only deliver to the account's own email).
+ *   GMAIL_USER / GMAIL_APP_PASSWORD — optional SMTP fallback for local development.
+ */
 
+const LIMITS = { name: 60, email: 120, phone: 30, subject: 80, message: 4000 };
+const SUBJECTS = ['An order or delivery', 'Sizing and fit', 'Fabric and care', 'Something else'];
+
+// Basic per-visitor rate limit: contact forms attract spam bots.
+const WINDOW_MS = 10 * 60_000, LIMIT = 5;
+const hits = new Map();
+function rateLimited(ip) {
+  const now = Date.now();
+  const recent = (hits.get(ip) ?? []).filter(t => now - t < WINDOW_MS);
+  recent.push(now);
+  hits.set(ip, recent);
+  if (hits.size > 5000) for (const [k, v] of hits) if (now - v[v.length - 1] > WINDOW_MS) hits.delete(k);
+  return recent.length > LIMIT;
+}
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const clean = (v, max) => String(v ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, max); // no header injection
+const fail = (res, status, message, field) => res.status(status).json({ success: false, message, field });
+
+function buildEmail(f) {
+  const rows = [
+    ['Name', `${f.firstName} ${f.lastName}`],
+    ['Email', f.email],
+    ['Phone', f.phone || 'Not given'],
+    ['About', f.subject],
+  ];
+  const html = `<!doctype html><html><body style="margin:0;background:#f6f2ea;font-family:-apple-system,Segoe UI,Arial,sans-serif;color:#14110e">
+  <div style="max-width:560px;margin:0 auto;padding:32px 20px">
+    <p style="margin:0;font-family:Georgia,serif;font-size:24px;letter-spacing:4px">KŌRA</p>
+    <p style="margin:4px 0 24px;font-size:11px;letter-spacing:1px;text-transform:uppercase;color:#7c766b">New message from the contact form</p>
+    <div style="background:#fff;border:1px solid #e4ddd0;border-radius:10px;padding:20px">
+      <table style="width:100%;border-collapse:collapse;font-size:14px">
+        ${rows.map(([k, v]) => `<tr><td style="padding:6px 0;color:#7c766b;width:90px;vertical-align:top">${esc(k)}</td><td style="padding:6px 0">${esc(v)}</td></tr>`).join('')}
+      </table>
+      <div style="margin-top:16px;padding-top:16px;border-top:1px solid #e4ddd0;font-size:14px;line-height:1.6;white-space:pre-wrap">${esc(f.message)}</div>
+    </div>
+    <p style="margin:16px 0 0;font-size:12px;color:#7c766b">Reply to this email to answer ${esc(f.firstName)} directly.</p>
+  </div></body></html>`;
+  const text = `New message from the KŌRA contact form\n\n${rows.map(([k, v]) => `${k}: ${v}`).join('\n')}\n\n${f.message}\n`;
+  return { subject: `Contact: ${f.subject} — ${f.firstName} ${f.lastName}`, html, text };
+}
+
+async function sendWithResend({ to, from, replyTo, subject, html, text }) {
+  const r = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from, to: [to], reply_to: replyTo, subject, html, text }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!r.ok) throw new Error(`Resend ${r.status}: ${(await r.text()).slice(0, 200)}`);
+}
+
+async function sendWithGmail({ to, replyTo, subject, html, text }) {
   const transporter = createTransport({
     service: 'gmail',
-    auth: {
-      user: 'roheravishal567@gmail.com',
-      pass: 'xtxs uyxf jgfv odfk',    
-    },
+    auth: { user: process.env.GMAIL_USER, pass: process.env.GMAIL_APP_PASSWORD },
+    connectionTimeout: 10_000, greetingTimeout: 10_000, socketTimeout: 15_000,
   });
+  await transporter.sendMail({ from: `KŌRA Contact <${process.env.GMAIL_USER}>`, to, replyTo, subject, html, text });
+}
 
-  const mailOptions = {
-    from: email,
-    to: 'roheravishal567@gmail.com',
-    subject: `✨ New Contact: ${subject}`,
-    html: `
-      <!DOCTYPE html>
-      <html lang="en">
-      <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>New Contact Message</title>
-        <style>
-          @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
-          
-          * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-          }
-          
-          body {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            line-height: 1.6;
-            color: #1a1a1a;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            padding: 20px;
-          }
-          
-          .email-wrapper {
-            max-width: 600px;
-            margin: 0 auto;
-            background: rgba(255, 255, 255, 0.98);
-            backdrop-filter: blur(20px);
-            border-radius: 20px;
-            box-shadow: 0 25px 50px rgba(0, 0, 0, 0.1);
-            border: 1px solid rgba(255, 255, 255, 0.3);
-            overflow: hidden;
-          }
-          
-          .header {
-            background: linear-gradient(135deg, #667eea, #764ba2);
-            padding: 40px 30px;
-            text-align: center;
-            position: relative;
-            overflow: hidden;
-          }
-          
-          .header::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            right: 0;
-            bottom: 0;
-            background: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><pattern id="grain" width="100" height="100" patternUnits="userSpaceOnUse"><circle cx="25" cy="25" r="1" fill="white" opacity="0.1"/><circle cx="75" cy="25" r="1" fill="white" opacity="0.05"/><circle cx="50" cy="50" r="1" fill="white" opacity="0.08"/><circle cx="25" cy="75" r="1" fill="white" opacity="0.06"/><circle cx="75" cy="75" r="1" fill="white" opacity="0.1"/></pattern></defs><rect width="100" height="100" fill="url(%23grain)"/></svg>');
-          }
-          
-          .header h1 {
-            color: white;
-            font-size: 28px;
-            font-weight: 700;
-            margin-bottom: 8px;
-            position: relative;
-            z-index: 1;
-          }
-          
-          .header p {
-            color: rgba(255, 255, 255, 0.9);
-            font-size: 16px;
-            font-weight: 400;
-            position: relative;
-            z-index: 1;
-          }
-          
-          .content {
-            padding: 40px 30px;
-          }
-          
-          .contact-card {
-            background: linear-gradient(135deg, #f8f9ff, #f0f2ff);
-            border-radius: 16px;
-            padding: 30px;
-            margin-bottom: 30px;
-            border: 1px solid rgba(102, 126, 234, 0.1);
-            position: relative;
-          }
-          
-          .contact-card::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            right: 0;
-            height: 4px;
-            background: linear-gradient(135deg, #667eea, #764ba2);
-            border-radius: 16px 16px 0 0;
-          }
-          
-          .info-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-            gap: 20px;
-            margin-bottom: 25px;
-          }
-          
-          .info-item {
-            background: white;
-            padding: 20px;
-            border-radius: 12px;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
-            border: 1px solid rgba(102, 126, 234, 0.08);
-            transition: all 0.3s ease;
-          }
-          
-          .info-item:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 8px 25px rgba(0, 0, 0, 0.1);
-          }
-          
-          .info-label {
-            font-size: 12px;
-            font-weight: 600;
-            color: #667eea;
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
-            margin-bottom: 8px;
-          }
-          
-          .info-value {
-            font-size: 16px;
-            font-weight: 500;
-            color: #1a1a1a;
-            word-break: break-all;
-          }
-          
-          .message-section {
-            background: white;
-            border-radius: 16px;
-            padding: 25px;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
-            border-left: 5px solid #667eea;
-            margin-top: 25px;
-          }
-          
-          .message-label {
-            font-size: 14px;
-            font-weight: 600;
-            color: #667eea;
-            margin-bottom: 15px;
-            display: flex;
-            align-items: center;
-            gap: 8px;
-          }
-          
-          .message-content {
-            font-size: 15px;
-            line-height: 1.7;
-            color: #2d3748;
-            background: #f8f9ff;
-            padding: 20px;
-            border-radius: 12px;
-            border: 1px solid rgba(102, 126, 234, 0.1);
-          }
-          
-          .footer {
-            background: linear-gradient(135deg, #f8f9ff, #f0f2ff);
-            padding: 25px 30px;
-            text-align: center;
-            border-top: 1px solid rgba(102, 126, 234, 0.1);
-          }
-          
-          .footer p {
-            font-size: 13px;
-            color: #667eea;
-            font-weight: 500;
-          }
-          
-          .badge {
-            display: inline-block;
-            background: linear-gradient(135deg, #667eea, #764ba2);
-            color: white;
-            padding: 6px 12px;
-            border-radius: 20px;
-            font-size: 12px;
-            font-weight: 600;
-            margin-top: 10px;
-          }
-          
-          @media (max-width: 640px) {
-            .email-wrapper {
-              margin: 10px;
-              border-radius: 16px;
-            }
-            
-            .header {
-              padding: 30px 20px;
-            }
-            
-            .content {
-              padding: 30px 20px;
-            }
-            
-            .contact-card {
-              padding: 25px 20px;
-            }
-            
-            .info-grid {
-              grid-template-columns: 1fr;
-              gap: 15px;
-            }
-            
-            .header h1 {
-              font-size: 24px;
-            }
-          }
-        </style>
-      </head>
-      <body>
-        <div class="email-wrapper">
-          <div class="header">
-            <h1>💫 New Contact Message</h1>
-            <p>Someone reached out through your contact form</p>
-          </div>
-          
-          <div class="content">
-            <div class="contact-card">
-              <div class="info-grid">
-                <div class="info-item">
-                  <div class="info-label">👤 Full Name</div>
-                  <div class="info-value">${fullName}</div>
-                </div>
-                
-                <div class="info-item">
-                  <div class="info-label">📧 Email Address</div>
-                  <div class="info-value">${email}</div>
-                </div>
-                
-                <div class="info-item">
-                  <div class="info-label">📱 Phone Number</div>
-                  <div class="info-value">${phone || 'Not provided'}</div>
-                </div>
-                
-                <div class="info-item">
-                  <div class="info-label">📋 Subject</div>
-                  <div class="info-value">${subject}</div>
-                </div>
-              </div>
-              
-              <div class="message-section">
-                <div class="message-label">
-                  💬 Message Content
-                </div>
-                <div class="message-content">
-                  ${message.replace(/\n/g, '<br>')}
-                </div>
-              </div>
-            </div>
-          </div>
-          
-          <div class="footer">
-            <p>✨ This message was automatically generated from your contact form</p>
-            <div class="badge">Contact Form Notification</div>
-          </div>
-        </div>
-      </body>
-      </html>
-    `,
+export async function sendEmail(req, res) {
+  const visitor = String(req.headers['x-forwarded-for'] ?? '').split(',')[0].trim() || req.ip;
+  if (rateLimited(visitor)) return fail(res, 429, 'That’s a lot of messages in a short time. Please try again in a few minutes.');
+
+  const f = {
+    firstName: clean(req.body?.firstName, LIMITS.name),
+    lastName: clean(req.body?.lastName, LIMITS.name),
+    email: clean(req.body?.email, LIMITS.email).toLowerCase(),
+    phone: clean(req.body?.phone, LIMITS.phone),
+    subject: clean(req.body?.subject, LIMITS.subject),
+    message: String(req.body?.message ?? '').trim().slice(0, LIMITS.message),
   };
+  if (!f.firstName) return fail(res, 400, 'Enter your first name.', 'firstName');
+  if (!f.lastName) return fail(res, 400, 'Enter your last name.', 'lastName');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(f.email)) return fail(res, 400, 'Enter an email address we can reply to.', 'email');
+  if (!SUBJECTS.includes(f.subject)) f.subject = 'Something else';
+  if (f.message.length < 10) return fail(res, 400, 'Write a little more so we can help (at least 10 characters).', 'message');
 
+  const to = process.env.CONTACT_TO || process.env.GMAIL_USER;
+  if (!to || (!process.env.RESEND_API_KEY && !(process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD))) {
+    console.error('Contact email is not configured (set RESEND_API_KEY and CONTACT_TO).');
+    return fail(res, 503, 'Messages can’t be sent right now. Please try again later.');
+  }
+
+  const mail = { to, replyTo: f.email, from: process.env.CONTACT_FROM || 'KŌRA Contact <onboarding@resend.dev>', ...buildEmail(f) };
   try {
-    await transporter.sendMail(mailOptions);
-    res.status(200).json({ success: true, message: 'Email sent successfully!' });
+    if (process.env.RESEND_API_KEY) await sendWithResend(mail);
+    else await sendWithGmail(mail);
+    res.status(200).json({ success: true, message: 'Message sent.' });
   } catch (error) {
-    console.error('Error sending email:', error);
-    res.status(500).json({ success: false, message: 'Email sending failed.' });
+    console.error('Contact email failed:', String(error?.message ?? error).slice(0, 300));
+    fail(res, 502, 'Your message didn’t send. Please try again in a moment.');
   }
 }
